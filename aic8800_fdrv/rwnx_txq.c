@@ -145,6 +145,39 @@ static void rwnx_txq_init(struct rwnx_txq *txq, int idx, u8 status,
 #endif /* CONFIG_RWNX_FULLMAC */
 }
 
+#if defined(CONFIG_RWNX_FULLMAC) && defined(CONFIG_ONE_TXQ)
+/*
+ * With CONFIG_ONE_TXQ every TXQ of a vif shares the netdev's single queue,
+ * so one TXQ draining must not restart it while another is still over its
+ * threshold: each vif counts its TXQs in RWNX_TXQ_NDEV_FLOW_CTRL, and the
+ * queue is woken only when that count is back to zero. All under
+ * tx_flow_lock, as the per-queue flow control is.
+ */
+static void rwnx_txq_fc_set(struct rwnx_txq *txq)
+{
+    struct rwnx_vif *vif = netdev_priv(txq->ndev);
+
+    if (!(txq->status & RWNX_TXQ_NDEV_FLOW_CTRL)) {
+        txq->status |= RWNX_TXQ_NDEV_FLOW_CTRL;
+        vif->txq_fc_cnt++;
+    }
+    netif_stop_subqueue(txq->ndev, 0);
+}
+
+/* Returns true when no TXQ of the vif holds the queue stopped any more */
+static bool rwnx_txq_fc_clear(struct rwnx_txq *txq)
+{
+    struct rwnx_vif *vif = netdev_priv(txq->ndev);
+
+    if (txq->status & RWNX_TXQ_NDEV_FLOW_CTRL) {
+        txq->status &= ~RWNX_TXQ_NDEV_FLOW_CTRL;
+        if (vif->txq_fc_cnt > 0)
+            vif->txq_fc_cnt--;
+    }
+    return vif->txq_fc_cnt == 0;
+}
+#endif
+
 /**
  * rwnx_txq_flush - Flush all buffers queued for a TXQ
  *
@@ -197,6 +230,17 @@ static void rwnx_txq_deinit(struct rwnx_hw *rwnx_hw, struct rwnx_txq *txq)
     spin_unlock_bh(&rwnx_hw->tx_lock);
 
     rwnx_txq_flush(rwnx_hw, txq);
+
+#if defined(CONFIG_RWNX_FULLMAC) && defined(CONFIG_ONE_TXQ)
+    if (txq->ndev && (txq->status & RWNX_TXQ_NDEV_FLOW_CTRL)) {
+        unsigned long flags;
+
+        spin_lock_irqsave(&rwnx_hw->usbdev->tx_flow_lock, flags);
+        if (rwnx_txq_fc_clear(txq) && !rwnx_hw->usbdev->tbusy)
+            netif_wake_subqueue(txq->ndev, 0);
+        spin_unlock_irqrestore(&rwnx_hw->usbdev->tx_flow_lock, flags);
+    }
+#endif
 }
 
 /**
@@ -791,10 +835,40 @@ void rwnx_txq_sta_switch_vif(struct rwnx_sta *sta, struct rwnx_vif *old_vif,
     if (!netif_carrier_ok(new_vif->ndev))
         netif_carrier_on(new_vif->ndev);
     txq = rwnx_txq_sta_get(sta, 0, rwnx_hw);
+#ifdef CONFIG_ONE_TXQ
+    {
+        unsigned long flags;
+
+        /* Move the STA's share of the flow control with it: off the vif
+         * its TXQs were on, onto new_vif. Then new_vif's single queue is
+         * stopped if it now holds any, and each queue is woken only if
+         * nothing holds it any more and USB is not busy. */
+        spin_lock_irqsave(&rwnx_hw->usbdev->tx_flow_lock, flags);
+        for (i = 0; i < NX_NB_TID_PER_STA; i++, txq++) {
+            if ((txq->status & RWNX_TXQ_NDEV_FLOW_CTRL) && txq->ndev) {
+                struct rwnx_vif *from = netdev_priv(txq->ndev);
+
+                if (from->txq_fc_cnt > 0)
+                    from->txq_fc_cnt--;
+                new_vif->txq_fc_cnt++;
+            }
+            txq->ndev = new_vif->ndev;
+        }
+        if (new_vif->txq_fc_cnt)
+            netif_stop_subqueue(new_vif->ndev, 0);
+        else if (!rwnx_hw->usbdev->tbusy)
+            netif_wake_subqueue(new_vif->ndev, 0);
+        if (old_vif && old_vif != new_vif && old_vif->ndev &&
+            !old_vif->txq_fc_cnt && !rwnx_hw->usbdev->tbusy)
+            netif_wake_subqueue(old_vif->ndev, 0);
+        spin_unlock_irqrestore(&rwnx_hw->usbdev->tx_flow_lock, flags);
+    }
+#else
     for (i = 0; i < NX_NB_TID_PER_STA; i++, txq++) {
         txq->ndev = new_vif->ndev;
         netif_wake_subqueue(txq->ndev, txq->ndev_idx);
     }
+#endif
 }
 #endif /* CONFIG_RWNX_FULLMAC */
 
@@ -824,7 +898,7 @@ void rwnx_txq_sta_switch_vif(struct rwnx_sta *sta, struct rwnx_vif *old_vif,
 int rwnx_txq_queue_skb(struct sk_buff *skb, struct rwnx_txq *txq,
                        struct rwnx_hw *rwnx_hw,  bool retry)
 {
-#ifndef CONFIG_ONE_TXQ
+#ifdef CONFIG_RWNX_FULLMAC
     unsigned long flags;
 #endif
 
@@ -857,19 +931,21 @@ int rwnx_txq_queue_skb(struct sk_buff *skb, struct rwnx_txq *txq,
 #endif
     /* Flowctrl corresponding netdev queue if needed */
 #ifdef CONFIG_RWNX_FULLMAC
-#ifndef CONFIG_ONE_TXQ
     /* If too many buffer are queued for this TXQ stop netdev queue */
     spin_lock_irqsave(&rwnx_hw->usbdev->tx_flow_lock, flags);
     if ((txq->ndev_idx != NDEV_NO_TXQ) && !rwnx_hw->usbdev->tbusy && ((skb_queue_len(&txq->sk_list) > RWNX_NDEV_FLOW_CTRL_STOP))) {
+#ifdef CONFIG_ONE_TXQ
+        rwnx_txq_fc_set(txq);
+#else
         txq->status |= RWNX_TXQ_NDEV_FLOW_CTRL;
         netif_stop_subqueue(txq->ndev, txq->ndev_idx);
+#endif
 #ifdef CREATE_TRACE_POINTS
         trace_txq_flowctrl_stop(txq);
 #endif
     }
     spin_unlock_irqrestore(&rwnx_hw->usbdev->tx_flow_lock, flags);
 
-#endif /* CONFIG_ONE_TXQ */
 #else /* ! CONFIG_RWNX_FULLMAC */
 
     if (!retry && ++txq->hwq->len == txq->hwq->len_stop) {
@@ -1233,7 +1309,7 @@ void rwnx_hwq_process(struct rwnx_hw *rwnx_hw, struct rwnx_hwq *hwq)
     struct rwnx_txq *txq, *next;
     int user, credit_map = 0;
     bool mu_enable;
-#ifndef CONFIG_ONE_TXQ
+#ifdef CONFIG_RWNX_FULLMAC
     unsigned long flags;
 #endif
 #ifdef CREATE_TRACE_POINTS
@@ -1302,20 +1378,23 @@ void rwnx_hwq_process(struct rwnx_hw *rwnx_hw, struct rwnx_hwq *hwq)
             }
             /* for u-apsd need to complete the SP to send EOSP frame */
         }
-#ifndef CONFIG_ONE_TXQ
         /* restart netdev queue if number of queued buffer is below threshold */
-	    spin_lock_irqsave(&rwnx_hw->usbdev->tx_flow_lock, flags);
-		if (unlikely(txq->status & RWNX_TXQ_NDEV_FLOW_CTRL) &&            
-			skb_queue_len(&txq->sk_list) < RWNX_NDEV_FLOW_CTRL_RESTART) {
+        spin_lock_irqsave(&rwnx_hw->usbdev->tx_flow_lock, flags);
+        if (unlikely(txq->status & RWNX_TXQ_NDEV_FLOW_CTRL) &&
+            skb_queue_len(&txq->sk_list) < RWNX_NDEV_FLOW_CTRL_RESTART) {
+#ifdef CONFIG_ONE_TXQ
+            if (rwnx_txq_fc_clear(txq) && !rwnx_hw->usbdev->tbusy)
+                netif_wake_subqueue(txq->ndev, 0);
+#else
             txq->status &= ~RWNX_TXQ_NDEV_FLOW_CTRL;
-	    if(!rwnx_hw->usbdev->tbusy)
-		netif_wake_subqueue(txq->ndev, txq->ndev_idx);
+            if (!rwnx_hw->usbdev->tbusy)
+                netif_wake_subqueue(txq->ndev, txq->ndev_idx);
+#endif
 #ifdef CREATE_TRACE_POINTS
             trace_txq_flowctrl_restart(txq);
 #endif
         }
-	spin_unlock_irqrestore(&rwnx_hw->usbdev->tx_flow_lock, flags);
-#endif /* CONFIG_ONE_TXQ */
+        spin_unlock_irqrestore(&rwnx_hw->usbdev->tx_flow_lock, flags);
 #endif /* CONFIG_RWNX_FULLMAC */
     }
 

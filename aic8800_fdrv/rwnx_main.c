@@ -1382,6 +1382,21 @@ static int rwnx_open(struct net_device *dev)
 #endif /* CONFIG_BR_SUPPORT */
 
     //netif_carrier_off(dev);
+#ifdef CONFIG_ONE_TXQ
+    {
+        unsigned long flags;
+
+        /* Start the single queue with no TXQ holding it. A TXQ re-initialised
+         * without rwnx_txq_deinit() (e.g. the disconnect indication did not
+         * come before rwnx_close() gave up waiting) loses its flow control
+         * flag but not its share of the count, which would otherwise keep
+         * the queue stopped for good once flow control next kicks in. Its
+         * later deinit cannot take the count below zero. */
+        spin_lock_irqsave(&rwnx_hw->usbdev->tx_flow_lock, flags);
+        rwnx_vif->txq_fc_cnt = 0;
+        spin_unlock_irqrestore(&rwnx_hw->usbdev->tx_flow_lock, flags);
+    }
+#endif
     netif_start_queue(dev);
 
     return error;
