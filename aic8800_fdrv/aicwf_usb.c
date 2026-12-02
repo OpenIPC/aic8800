@@ -65,6 +65,13 @@ void aicwf_usb_tx_flowctrl(struct rwnx_hw *rwnx_hw, bool state)
             continue;
         if (state)
             netif_tx_stop_all_queues(rwnx_vif->ndev);//netif_stop_queue(rwnx_vif->ndev);
+#ifdef CONFIG_ONE_TXQ
+        /* The vif's one queue is also held by its TXQs over the threshold
+         * (txq_fc_cnt); the TXQ that brings that count to zero wakes it.
+         * Called under tx_flow_lock, as that count is kept. */
+        else if (rwnx_vif->txq_fc_cnt)
+            continue;
+#endif
         else
             netif_tx_wake_all_queues(rwnx_vif->ndev);//netif_wake_queue(rwnx_vif->ndev);
 	}

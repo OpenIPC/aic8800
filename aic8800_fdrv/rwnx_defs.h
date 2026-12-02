@@ -357,6 +357,10 @@ struct rwnx_vif {
                                    TDLS station */
     u8 tdls_status;             /* Status of the TDLS link */
     bool tdls_chsw_prohibited;  /* Indicate if TDLS Channel Switch is prohibited */
+#ifdef CONFIG_ONE_TXQ
+    int txq_fc_cnt;             /* TXQs holding the one netdev queue stopped
+                                   (RWNX_TXQ_NDEV_FLOW_CTRL); under tx_flow_lock */
+#endif
     bool wep_enabled;           /* 1 if WEP is enabled */
     bool wep_auth_err;          /* 1 if auth status code is not supported auth alg when WEP enabled */
     enum nl80211_auth_type last_auth_type; /* Authentication type (algorithm) sent in the last connection

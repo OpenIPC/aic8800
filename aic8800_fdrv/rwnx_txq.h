@@ -250,6 +250,12 @@ struct rwnx_sw_txhdr;
 #define RWNX_TXQ_POS_ID(txq)   0
 #endif /* CONFIG_RWNX_MUMIMO_TX */
 
+#if defined(CONFIG_ONE_TXQ) && defined(CONFIG_PER_STA_FC)
+/* Per-STA flow control stops and wakes one STA's netdev queues; with a
+ * single queue shared by every STA there is nothing per STA to stop. */
+#error "CONFIG_PER_STA_FC needs per-STA netdev queues: not with CONFIG_ONE_TXQ"
+#endif
+
 static inline bool rwnx_txq_is_stopped(struct rwnx_txq *txq)
 {
     return (txq->status & RWNX_TXQ_STOP);
