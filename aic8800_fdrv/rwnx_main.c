@@ -1721,6 +1721,24 @@ static const struct net_device_ops rwnx_netdev_ops = {
 //    .ndo_set_rx_mode        = rwnx_set_multicast_list,
 };
 
+#ifndef CONFIG_RWNX_MON_XMIT
+/*
+ * Without CONFIG_RWNX_MON_XMIT the monitor interface has no TX path: the
+ * firmware is only configured for monitor RX, via ME_CONFIG_MONITOR_REQ.
+ * Leaving ndo_start_xmit unset means any AF_PACKET transmit on the monitor
+ * netdev (e.g. a raw-socket injection/capture tool) turns into a NULL
+ * indirect call inside dev_hard_start_xmit() and crashes the kernel.
+ * Provide an explicit drop so the network stack always has a valid
+ * callback to call.
+ */
+static netdev_tx_t rwnx_monitor_start_xmit(struct sk_buff *skb,
+					    struct net_device *dev)
+{
+	dev_kfree_skb_any(skb);
+	return NETDEV_TX_OK;
+}
+#endif
+
 static const struct net_device_ops rwnx_netdev_monitor_ops = {
     .ndo_open               = rwnx_open,
     .ndo_stop               = rwnx_close,
@@ -1732,6 +1750,8 @@ static const struct net_device_ops rwnx_netdev_monitor_ops = {
     #ifdef CONFIG_RWNX_MON_XMIT
     .ndo_start_xmit         = rwnx_start_monitor_if_xmit,
     .ndo_select_queue       = rwnx_select_queue,
+    #else
+    .ndo_start_xmit         = rwnx_monitor_start_xmit,
     #endif
     .ndo_get_stats          = rwnx_get_stats,
     .ndo_set_mac_address    = rwnx_set_mac_address,
